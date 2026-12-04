@@ -2,6 +2,7 @@ import os
 import glob
 import asyncio
 import aiohttp
+from aiohttp import web
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
@@ -88,7 +89,7 @@ async def execute_order(session, order):
     })
     print(f"[+] Order #{oid} Completed ({len(selected)} views)")
 
-async def main():
+async def poll_cpanel():
     await load_workers()
     print(f"[*] Engine Running | Total Bots Ready: {len(workers)}")
 
@@ -103,5 +104,21 @@ async def main():
                 print(f"[!] Poll Error: {e}")
             await asyncio.sleep(5)
 
+# Dummy Web Server taaki Render Free Web Service port detect kar le
+async def health_check(request):
+    return web.Response(text=f"Lavi Live Worker Active | Bots: {len(workers)}")
+
+async def main():
+    app = web.Application()
+    app.router.add_get('/', health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    print(f"[*] Web Health Server listening on port {port}")
+    await poll_cpanel()
+
 if __name__ == "__main__":
     asyncio.run(main())
+
