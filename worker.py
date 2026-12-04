@@ -1,8 +1,8 @@
 import os
+import glob
 import asyncio
 import aiohttp
 from telethon import TelegramClient
-from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from pytgcalls import PyTgCalls
@@ -19,16 +19,19 @@ HOLD_SECONDS = 1800  # Bots 30 minutes tak meeting mein rahenge
 workers = []
 
 async def load_workers():
-    raw = os.environ.get("SESSIONS", "")
-    strings = [line.strip() for line in raw.splitlines() if line.strip()]
-    for idx, s_str in enumerate(strings):
+    session_files = glob.glob("sessions/*.session")
+    for idx, path in enumerate(session_files):
         try:
-            client = TelegramClient(StringSession(s_str), API_ID, API_HASH)
-            await client.start()
+            session_name = path.replace(".session", "")
+            client = TelegramClient(session_name, API_ID, API_HASH)
+            await client.connect()
+            if not await client.is_user_authorized():
+                print(f"[-] Worker #{idx+1} ({path}) Unauthorized/Banned")
+                continue
             call_py = PyTgCalls(client)
             await call_py.start()
             workers.append((client, call_py))
-            print(f"[+] Worker #{idx+1} Active")
+            print(f"[+] Worker #{idx+1} ({path}) Active")
         except Exception as e:
             print(f"[-] Worker #{idx+1} Error: {e}")
 
