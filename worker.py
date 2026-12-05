@@ -14,13 +14,14 @@ API_ID = 33158351
 API_HASH = "806b779947fe00bbfbd74ce26d7a7d03"
 CPANEL_API = "https://telegrambot.us.cc/api.php"
 WORKER_SECRET = "WORKER_SECRET_999"
-HOLD_SECONDS = 1800  # Bots 30 minutes tak meeting mein rahenge
+HOLD_SECONDS = 1800
 # ==========================================
 
 workers = []
 
 async def load_workers():
     session_files = glob.glob("sessions/*.session")
+    print(f"[*] Found session files: {session_files}")
     for idx, path in enumerate(session_files):
         try:
             session_name = path.replace(".session", "")
@@ -62,6 +63,7 @@ async def single_bot_view(client, call_py, link, duration):
                 video_flags=MediaStream.Flags.IGNORE
             )
         )
+        print(f"[+] Bot joined call in {chat_id}")
         await asyncio.sleep(duration)
         await call_py.leave_call(chat_id)
     except Exception as e:
@@ -71,10 +73,11 @@ async def execute_order(session, order):
     oid = order["id"]
     link = order["meeting_link"]
     qty = int(order["quantity"])
+    print(f"[*] Executing Order #{oid} -> {link} ({qty} views)")
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
-    })
+    }, ssl=False)
 
     selected = workers[:qty]
     tasks = []
@@ -86,25 +89,29 @@ async def execute_order(session, order):
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Completed"
-    })
+    }, ssl=False)
     print(f"[+] Order #{oid} Completed ({len(selected)} views)")
 
 async def poll_cpanel():
     await load_workers()
     print(f"[*] Engine Running | Total Bots Ready: {len(workers)}")
 
-    async with aiohttp.ClientSession() as session:
+    connector = aiohttp.TCPConnector(ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as session:
         while True:
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
-                    data = await r.json()
-                    for order in data.get("orders", []):
+                    text = await r.text()
+                    data = await r.json(content_type=None)
+                    orders = data.get("orders", [])
+                    if orders:
+                        print(f"[*] Fetched {len(orders)} pending orders")
+                    for order in orders:
                         asyncio.create_task(execute_order(session, order))
             except Exception as e:
                 print(f"[!] Poll Error: {e}")
             await asyncio.sleep(5)
 
-# Dummy Web Server taaki Render Free Web Service port detect kar le
 async def health_check(request):
     return web.Response(text=f"Lavi Live Worker Active | Bots: {len(workers)}")
 
@@ -121,4 +128,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
