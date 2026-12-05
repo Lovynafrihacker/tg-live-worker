@@ -1,10 +1,12 @@
 import os
 import glob
+import random
 import asyncio
 import subprocess
 import aiohttp
 from aiohttp import web
 from telethon import TelegramClient
+from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from pytgcalls import PyTgCalls
@@ -15,13 +17,39 @@ API_ID = 33158351
 API_HASH = "806b779947fe00bbfbd74ce26d7a7d03"
 CPANEL_API = "https://telegrambot.us.cc/api.php"
 WORKER_SECRET = "WORKER_SECRET_999"
-HOLD_SECONDS = 1800
 SILENCE_FILE = "/app/silence.mp3"
 # ==========================================
 
-workers = []
+FIRST_NAMES = [
+    "Aarav", "Rohan", "Vikram", "Kabir", "Aditya", "Siddharth", "Karan", "Arjun",
+    "Priya", "Neha", "Ananya", "Simran", "Pooja", "Kavya", "Riya", "Sneha",
+    "Manish", "Rahul", "Deepak", "Nikhil", "Varun", "Harsh", "Yash", "Sahil",
+    "Divya", "Komal", "Megha", "Shreya", "Nidhi", "Tanya", "Swati", "Muskan"
+]
 
-# Generate 10-second local silent MP3 using ffmpeg (100% reliable, no network fail)
+LAST_NAMES = [
+    "Sharma", "Verma", "Singh", "Gupta", "Patel", "Kumar", "Gill", "Sandhu",
+    "Yadav", "Chauhan", "Joshi", "Mehta", "Malhotra", "Kapoor", "Bansal", "Chopra",
+    "Thakur", "Nair", "Reddy", "Das", "Mishra", "Tiwari", "Rana", "Saini"
+]
+
+workers = []
+rr_index = 0
+used_names = set()
+
+def get_unique_indian_name():
+    global used_names
+    if len(used_names) > 500:
+        used_names.clear()
+    for _ in range(50):
+        fn = random.choice(FIRST_NAMES)
+        ln = random.choice(LAST_NAMES)
+        full = f"{fn} {ln}"
+        if full not in used_names:
+            used_names.add(full)
+            return fn, ln
+    return random.choice(FIRST_NAMES), random.choice(LAST_NAMES)
+
 def ensure_silence_file():
     if not os.path.exists(SILENCE_FILE):
         subprocess.run([
@@ -31,8 +59,7 @@ def ensure_silence_file():
 
 async def load_workers():
     ensure_silence_file()
-    session_files = glob.glob("sessions/*.session")
-    print(f"[*] Found session files: {session_files}")
+    session_files = sorted(glob.glob("sessions/*.session"))
     for idx, path in enumerate(session_files):
         try:
             session_name = path.replace(".session", "")
@@ -47,6 +74,17 @@ async def load_workers():
             print(f"[+] Worker #{idx+1} ({path}) Active")
         except Exception as e:
             print(f"[-] Worker #{idx+1} Error: {e}")
+
+def get_cyclic_workers(qty):
+    global rr_index
+    total = len(workers)
+    if total == 0:
+        return []
+    selected = []
+    for _ in range(qty):
+        selected.append(workers[rr_index % total])
+        rr_index += 1
+    return selected
 
 async def join_target(client, link):
     clean = link.split("?")[0].rstrip("/")
@@ -64,27 +102,50 @@ async def join_target(client, link):
         await client(JoinChannelRequest(entity))
         return entity.id
 
-async def single_bot_view(client, call_py, link, duration):
+async def single_bot_view(session, oid, client, call_py, link, duration_secs):
+    peer_id = None
     try:
+        # Step 1: Change Telegram Profile Name to a fresh unique Indian name before joining
+        fn, ln = get_unique_indian_name()
+        try:
+            await client(UpdateProfileRequest(first_name=fn, last_name=ln))
+            await asyncio.sleep(0.8)
+        except Exception as name_err:
+            print(f"[!] Name update skipped (FloodWait/Limit): {name_err}")
+
+        # Step 2: Join Channel/Group & Enter Live Call
         chat_id = await join_target(client, link)
-        # Ensure negative peer ID format for channels/supergroups if needed
         peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
 
+        # Leave if already in this call so it can rejoin with fresh name
         try:
-            await call_py.play(
-                peer_id,
-                MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
-            )
+            await call_py.leave_call(peer_id)
+            await asyncio.sleep(1)
         except Exception:
-            # Fallback to raw chat_id if -100 prefix not expected
-            await call_py.play(
-                chat_id,
-                MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
-            )
+            pass
+
+        try:
+            await call_py.play(peer_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
+        except Exception:
+            await call_py.play(chat_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
             peer_id = chat_id
 
-        print(f"[+] SUCCESS: Bot joined Live Stream in {peer_id}")
-        await asyncio.sleep(duration)
+        print(f"[+] Order #{oid}: Joined as '{fn} {ln}' in {peer_id}")
+
+        # Step 3: Stay in Live Stream & Monitor Cancel
+        elapsed = 0
+        while elapsed < duration_secs:
+            await asyncio.sleep(5)
+            elapsed += 5
+            try:
+                async with session.get(f"{CPANEL_API}?action=worker_check_cancel&key={WORKER_SECRET}&order_id={oid}") as r:
+                    chk = await r.json(content_type=None)
+                    if chk.get("canceled"):
+                        print(f"[!] Order #{oid}: Canceled, leaving call...")
+                        break
+            except Exception:
+                pass
+
         await call_py.leave_call(peer_id)
     except Exception as e:
         print(f"[!] Live Join Error: {type(e).__name__} -> {e}")
@@ -93,24 +154,34 @@ async def execute_order(session, order):
     oid = order["id"]
     link = order["meeting_link"]
     qty = int(order["quantity"])
-    print(f"[*] Executing Order #{oid} -> {link} ({qty} views)")
+    mins = int(order.get("duration_mins", 30))
+    duration_secs = mins * 60
+
+    print(f"[*] Executing Order #{oid} -> {link} | {qty} views | {mins} mins")
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
     }, ssl=False)
 
-    selected = workers[:qty]
-    tasks = []
-    for client, call_py in selected:
-        tasks.append(asyncio.create_task(single_bot_view(client, call_py, link, HOLD_SECONDS)))
-        await asyncio.sleep(1.5)
+    # Process in waves of 5 (total available bots) so all 5 keep rejoining with new names
+    batch_size = max(1, len(workers))
+    remaining = qty
 
-    await asyncio.gather(*tasks)
+    while remaining > 0:
+        current_wave = min(remaining, batch_size)
+        selected = get_cyclic_workers(current_wave)
+        tasks = []
+        for client, call_py in selected:
+            tasks.append(asyncio.create_task(single_bot_view(session, oid, client, call_py, link, duration_secs)))
+            await asyncio.sleep(1.5)
+
+        await asyncio.gather(*tasks)
+        remaining -= current_wave
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Completed"
     }, ssl=False)
-    print(f"[+] Order #{oid} Completed ({len(selected)} views)")
+    print(f"[+] Order #{oid} Completed ({qty} total views delivered)")
 
 async def poll_cpanel():
     await load_workers()
@@ -122,15 +193,14 @@ async def poll_cpanel():
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
                     data = await r.json(content_type=None)
-                    orders = data.get("orders", [])
-                    for order in orders:
+                    for order in data.get("orders", []):
                         asyncio.create_task(execute_order(session, order))
             except Exception as e:
                 print(f"[!] Poll Error: {e}")
             await asyncio.sleep(5)
 
 async def health_check(request):
-    return web.Response(text=f"Lavi Live Worker Active | Bots: {len(workers)}")
+    return web.Response(text=f"LaviLive Pro Engine Active | Bots: {len(workers)}")
 
 async def main():
     app = web.Application()
@@ -140,7 +210,6 @@ async def main():
     port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
-    print(f"[*] Web Health Server listening on port {port}")
     await poll_cpanel()
 
 if __name__ == "__main__":
