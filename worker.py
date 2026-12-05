@@ -1,6 +1,7 @@
 import os
 import glob
 import asyncio
+import subprocess
 import aiohttp
 from aiohttp import web
 from telethon import TelegramClient
@@ -15,11 +16,21 @@ API_HASH = "806b779947fe00bbfbd74ce26d7a7d03"
 CPANEL_API = "https://telegrambot.us.cc/api.php"
 WORKER_SECRET = "WORKER_SECRET_999"
 HOLD_SECONDS = 1800
+SILENCE_FILE = "/app/silence.mp3"
 # ==========================================
 
 workers = []
 
+# Generate 10-second local silent MP3 using ffmpeg (100% reliable, no network fail)
+def ensure_silence_file():
+    if not os.path.exists(SILENCE_FILE):
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            "-t", "10", "-q:a", "9", "-acodec", "libmp3lame", SILENCE_FILE
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 async def load_workers():
+    ensure_silence_file()
     session_files = glob.glob("sessions/*.session")
     print(f"[*] Found session files: {session_files}")
     for idx, path in enumerate(session_files):
@@ -56,18 +67,27 @@ async def join_target(client, link):
 async def single_bot_view(client, call_py, link, duration):
     try:
         chat_id = await join_target(client, link)
-        await call_py.play(
-            chat_id,
-            MediaStream(
-                "https://github.com/anars/blank-audio/blob/master/10-seconds-of-silence.mp3?raw=true",
-                video_flags=MediaStream.Flags.IGNORE
+        # Ensure negative peer ID format for channels/supergroups if needed
+        peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
+
+        try:
+            await call_py.play(
+                peer_id,
+                MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
             )
-        )
-        print(f"[+] Bot joined call in {chat_id}")
+        except Exception:
+            # Fallback to raw chat_id if -100 prefix not expected
+            await call_py.play(
+                chat_id,
+                MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
+            )
+            peer_id = chat_id
+
+        print(f"[+] SUCCESS: Bot joined Live Stream in {peer_id}")
         await asyncio.sleep(duration)
-        await call_py.leave_call(chat_id)
+        await call_py.leave_call(peer_id)
     except Exception as e:
-        print(f"[!] View Error: {e}")
+        print(f"[!] Live Join Error: {type(e).__name__} -> {e}")
 
 async def execute_order(session, order):
     oid = order["id"]
@@ -101,11 +121,8 @@ async def poll_cpanel():
         while True:
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
-                    text = await r.text()
                     data = await r.json(content_type=None)
                     orders = data.get("orders", [])
-                    if orders:
-                        print(f"[*] Fetched {len(orders)} pending orders")
                     for order in orders:
                         asyncio.create_task(execute_order(session, order))
             except Exception as e:
