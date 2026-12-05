@@ -99,30 +99,25 @@ async def join_target(client, link):
     else:
         username = clean.split("/")[-1]
         entity = await client.get_entity(username)
-        await client(JoinChannelRequest(entity))
+        try:
+            await client(JoinChannelRequest(entity))
+        except Exception:
+            pass
         return entity.id
 
-async def single_bot_view(session, oid, client, call_py, link, duration_secs):
-    peer_id = None
+async def single_bot_join_stay(oid, client, call_py, link):
     try:
-        # Step 1: Change Telegram Profile Name to a fresh unique Indian name before joining
+        # 1. Change Telegram Profile Name to a fresh unique Indian name
         fn, ln = get_unique_indian_name()
         try:
             await client(UpdateProfileRequest(first_name=fn, last_name=ln))
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.6)
         except Exception as name_err:
-            print(f"[!] Name update skipped (FloodWait/Limit): {name_err}")
+            print(f"[!] Name change limit: {name_err}")
 
-        # Step 2: Join Channel/Group & Enter Live Call
+        # 2. Join Channel/Group & Enter Live Call (WITHOUT leaving previous call)
         chat_id = await join_target(client, link)
         peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
-
-        # Leave if already in this call so it can rejoin with fresh name
-        try:
-            await call_py.leave_call(peer_id)
-            await asyncio.sleep(1)
-        except Exception:
-            pass
 
         try:
             await call_py.play(peer_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
@@ -130,62 +125,66 @@ async def single_bot_view(session, oid, client, call_py, link, duration_secs):
             await call_py.play(chat_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
             peer_id = chat_id
 
-        print(f"[+] Order #{oid}: Joined as '{fn} {ln}' in {peer_id}")
-
-        # Step 3: Stay in Live Stream & Monitor Cancel
-        elapsed = 0
-        while elapsed < duration_secs:
-            await asyncio.sleep(5)
-            elapsed += 5
-            try:
-                async with session.get(f"{CPANEL_API}?action=worker_check_cancel&key={WORKER_SECRET}&order_id={oid}") as r:
-                    chk = await r.json(content_type=None)
-                    if chk.get("canceled"):
-                        print(f"[!] Order #{oid}: Canceled, leaving call...")
-                        break
-            except Exception:
-                pass
-
-        await call_py.leave_call(peer_id)
+        print(f"[+] Order #{oid}: Joined & Staying as '{fn} {ln}' in {peer_id}")
     except Exception as e:
         print(f"[!] Live Join Error: {type(e).__name__} -> {e}")
+
+async def monitor_manual_stop(session, oid, link):
+    # Only leaves if user explicitly clicks "Stop & Cancel" on Web Panel or Bot
+    while True:
+        await asyncio.sleep(10)
+        try:
+            async with session.get(f"{CPANEL_API}?action=worker_check_cancel&key={WORKER_SECRET}&order_id={oid}") as r:
+                chk = await r.json(content_type=None)
+                if chk.get("canceled"):
+                    print(f"[!] Order #{oid}: Manual Stop triggered, leaving calls...")
+                    for client, call_py in workers:
+                        try:
+                            chat_id = await join_target(client, link)
+                            peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
+                            await call_py.leave_call(peer_id)
+                        except Exception:
+                            pass
+                    break
+        except Exception:
+            pass
 
 async def execute_order(session, order):
     oid = order["id"]
     link = order["meeting_link"]
     qty = int(order["quantity"])
-    mins = int(order.get("duration_mins", 30))
-    duration_secs = mins * 60
 
-    print(f"[*] Executing Order #{oid} -> {link} | {qty} views | {mins} mins")
+    print(f"[*] Executing Order #{oid} -> {link} | {qty} views (No-Exit Mode)")
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
     }, ssl=False)
 
-    # Process in waves of 5 (total available bots) so all 5 keep rejoining with new names
+    # Fire all requested joins in waves using the 5 accounts without exiting them
     batch_size = max(1, len(workers))
     remaining = qty
 
     while remaining > 0:
         current_wave = min(remaining, batch_size)
         selected = get_cyclic_workers(current_wave)
-        tasks = []
         for client, call_py in selected:
-            tasks.append(asyncio.create_task(single_bot_view(session, oid, client, call_py, link, duration_secs)))
+            await single_bot_join_stay(oid, client, call_py, link)
             await asyncio.sleep(1.5)
-
-        await asyncio.gather(*tasks)
         remaining -= current_wave
+        if remaining > 0:
+            await asyncio.sleep(3)
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Completed"
     }, ssl=False)
-    print(f"[+] Order #{oid} Completed ({qty} total views delivered)")
+    print(f"[+] Order #{oid} Completed — All bots staying inside meeting!")
+
+    # Keep watching only in case user manually clicks Stop/Cancel
+    asyncio.create_task(monitor_manual_stop(session, oid, link))
 
 async def poll_cpanel():
     await load_workers()
-    print(f"[*] Engine Running | Total Bots Ready: {len(workers)}")
+    print(f"[*] Engine Running (No-Exit Mode) | Total Bots Ready: {len(workers)}")
 
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
@@ -200,7 +199,7 @@ async def poll_cpanel():
             await asyncio.sleep(5)
 
 async def health_check(request):
-    return web.Response(text=f"LaviLive Pro Engine Active | Bots: {len(workers)}")
+    return web.Response(text=f"LaviLive No-Exit Engine Active | Bots: {len(workers)}")
 
 async def main():
     app = web.Application()
