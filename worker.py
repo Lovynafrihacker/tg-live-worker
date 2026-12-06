@@ -60,6 +60,7 @@ def ensure_silence_file():
 async def load_workers():
     ensure_silence_file()
     session_files = sorted(glob.glob("sessions/*.session"))
+    print(f"[*] Found {len(session_files)} session files")
     for idx, path in enumerate(session_files):
         try:
             session_name = path.replace(".session", "")
@@ -107,30 +108,39 @@ async def join_target(client, link):
 
 async def single_bot_join_stay(oid, client, call_py, link):
     try:
-        # 1. Change Telegram Profile Name to a fresh unique Indian name
+        # 1. Change Profile Name to a fresh unique Indian name
         fn, ln = get_unique_indian_name()
         try:
             await client(UpdateProfileRequest(first_name=fn, last_name=ln))
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.5)
         except Exception as name_err:
-            print(f"[!] Name change limit: {name_err}")
+            print(f"[!] Name update skipped: {name_err}")
 
-        # 2. Join Channel/Group & Enter Live Call (WITHOUT leaving previous call)
+        # 2. Resolve Target Chat ID
         chat_id = await join_target(client, link)
         peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
 
+        # 3. Quick reset if already inside call so PyTgCalls doesn't throw AlreadyJoined error
+        for pid in (peer_id, chat_id):
+            try:
+                await call_py.leave_call(pid)
+                await asyncio.sleep(0.4)
+            except Exception:
+                pass
+
+        # 4. Join Live Stream & Stay inside
         try:
             await call_py.play(peer_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
+            joined_id = peer_id
         except Exception:
             await call_py.play(chat_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
-            peer_id = chat_id
+            joined_id = chat_id
 
-        print(f"[+] Order #{oid}: Joined & Staying as '{fn} {ln}' in {peer_id}")
+        print(f"[+] SUCCESS Order #{oid}: Joined & Staying as '{fn} {ln}' in {joined_id}")
     except Exception as e:
-        print(f"[!] Live Join Error: {type(e).__name__} -> {e}")
+        print(f"[!] Live Join Error Order #{oid}: {type(e).__name__} -> {e}")
 
 async def monitor_manual_stop(session, oid, link):
-    # Only leaves if user explicitly clicks "Stop & Cancel" on Web Panel or Bot
     while True:
         await asyncio.sleep(10)
         try:
@@ -154,13 +164,12 @@ async def execute_order(session, order):
     link = order["meeting_link"]
     qty = int(order["quantity"])
 
-    print(f"[*] Executing Order #{oid} -> {link} | {qty} views (No-Exit Mode)")
+    print(f"[*] Executing Order #{oid} -> {link} | {qty} views")
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
     }, ssl=False)
 
-    # Fire all requested joins in waves using the 5 accounts without exiting them
     batch_size = max(1, len(workers))
     remaining = qty
 
@@ -169,22 +178,21 @@ async def execute_order(session, order):
         selected = get_cyclic_workers(current_wave)
         for client, call_py in selected:
             await single_bot_join_stay(oid, client, call_py, link)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.2)
         remaining -= current_wave
         if remaining > 0:
-            await asyncio.sleep(3)
+            await asyncio.sleep(2.5)
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Completed"
     }, ssl=False)
-    print(f"[+] Order #{oid} Completed — All bots staying inside meeting!")
+    print(f"[+] Order #{oid} Completed — Bots active in meeting!")
 
-    # Keep watching only in case user manually clicks Stop/Cancel
     asyncio.create_task(monitor_manual_stop(session, oid, link))
 
 async def poll_cpanel():
     await load_workers()
-    print(f"[*] Engine Running (No-Exit Mode) | Total Bots Ready: {len(workers)}")
+    print(f"[*] Engine Running | Total Bots Ready: {len(workers)}")
 
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
@@ -199,7 +207,7 @@ async def poll_cpanel():
             await asyncio.sleep(5)
 
 async def health_check(request):
-    return web.Response(text=f"LaviLive No-Exit Engine Active | Bots: {len(workers)}")
+    return web.Response(text=f"LaviLive Engine Active | Bots: {len(workers)}")
 
 async def main():
     app = web.Application()
