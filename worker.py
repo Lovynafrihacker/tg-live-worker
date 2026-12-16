@@ -23,25 +23,24 @@ SILENCE_FILE = "/app/silence.mp3"
 FIRST_NAMES = [
     "Aarav", "Rohan", "Vikram", "Kabir", "Aditya", "Siddharth", "Karan", "Arjun",
     "Priya", "Neha", "Ananya", "Simran", "Pooja", "Kavya", "Riya", "Sneha",
-    "Manish", "Rahul", "Deepak", "Nikhil", "Varun", "Harsh", "Yash", "Sahil",
-    "Divya", "Komal", "Megha", "Shreya", "Nidhi", "Tanya", "Swati", "Muskan"
+    "Manish", "Rahul", "Deepak", "Nikhil", "Varun", "Harsh", "Yash", "Sahil"
 ]
 
 LAST_NAMES = [
     "Sharma", "Verma", "Singh", "Gupta", "Patel", "Kumar", "Gill", "Sandhu",
-    "Yadav", "Chauhan", "Joshi", "Mehta", "Malhotra", "Kapoor", "Bansal", "Chopra",
-    "Thakur", "Nair", "Reddy", "Das", "Mishra", "Tiwari", "Rana", "Saini"
+    "Yadav", "Chauhan", "Joshi", "Mehta", "Malhotra", "Kapoor", "Bansal", "Chopra"
 ]
 
 workers = []
 rr_index = 0
 used_names = set()
+last_status = "Initializing..."
 
 def get_unique_indian_name():
     global used_names
-    if len(used_names) > 500:
+    if len(used_names) > 400:
         used_names.clear()
-    for _ in range(50):
+    for _ in range(40):
         fn = random.choice(FIRST_NAMES)
         ln = random.choice(LAST_NAMES)
         full = f"{fn} {ln}"
@@ -58,23 +57,23 @@ def ensure_silence_file():
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 async def load_workers():
+    global last_status
     ensure_silence_file()
     session_files = sorted(glob.glob("sessions/*.session"))
-    print(f"[*] Found {len(session_files)} session files")
     for idx, path in enumerate(session_files):
         try:
             session_name = path.replace(".session", "")
             client = TelegramClient(session_name, API_ID, API_HASH)
             await client.connect()
             if not await client.is_user_authorized():
-                print(f"[-] Worker #{idx+1} ({path}) Unauthorized/Banned")
+                last_status = f"Session Unauthorized: {path}"
                 continue
             call_py = PyTgCalls(client)
             await call_py.start()
             workers.append((client, call_py))
-            print(f"[+] Worker #{idx+1} ({path}) Active")
         except Exception as e:
-            print(f"[-] Worker #{idx+1} Error: {e}")
+            last_status = f"Load Error ({path}): {e}"
+    last_status = f"Ready | Active Bots: {len(workers)}"
 
 def get_cyclic_workers(qty):
     global rr_index
@@ -87,16 +86,15 @@ def get_cyclic_workers(qty):
         rr_index += 1
     return selected
 
-async def join_target(client, link):
+async def resolve_peer(client, link):
     clean = link.split("?")[0].rstrip("/")
     if "/+" in clean or "/joinchat/" in clean:
         invite_hash = clean.split("/")[-1].replace("+", "")
         try:
             res = await client(ImportChatInviteRequest(invite_hash))
-            return res.chats[0].id
+            entity = res.chats[0]
         except Exception:
             entity = await client.get_entity(clean)
-            return entity.id
     else:
         username = clean.split("/")[-1]
         entity = await client.get_entity(username)
@@ -104,67 +102,50 @@ async def join_target(client, link):
             await client(JoinChannelRequest(entity))
         except Exception:
             pass
-        return entity.id
+    # Get full Telethon peer ID (negative -100... for channels/supergroups)
+    peer_id = await client.get_peer_id(entity)
+    return peer_id
 
 async def single_bot_join_stay(oid, client, call_py, link):
+    global last_status
     try:
-        # 1. Change Profile Name to a fresh unique Indian name
         fn, ln = get_unique_indian_name()
         try:
             await client(UpdateProfileRequest(first_name=fn, last_name=ln))
-            await asyncio.sleep(0.5)
-        except Exception as name_err:
-            print(f"[!] Name update skipped: {name_err}")
-
-        # 2. Resolve Target Chat ID
-        chat_id = await join_target(client, link)
-        peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
-
-        # 3. Quick reset if already inside call so PyTgCalls doesn't throw AlreadyJoined error
-        for pid in (peer_id, chat_id):
-            try:
-                await call_py.leave_call(pid)
-                await asyncio.sleep(0.4)
-            except Exception:
-                pass
-
-        # 4. Join Live Stream & Stay inside
-        try:
-            await call_py.play(peer_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
-            joined_id = peer_id
-        except Exception:
-            await call_py.play(chat_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
-            joined_id = chat_id
-
-        print(f"[+] SUCCESS Order #{oid}: Joined & Staying as '{fn} {ln}' in {joined_id}")
-    except Exception as e:
-        print(f"[!] Live Join Error Order #{oid}: {type(e).__name__} -> {e}")
-
-async def monitor_manual_stop(session, oid, link):
-    while True:
-        await asyncio.sleep(10)
-        try:
-            async with session.get(f"{CPANEL_API}?action=worker_check_cancel&key={WORKER_SECRET}&order_id={oid}") as r:
-                chk = await r.json(content_type=None)
-                if chk.get("canceled"):
-                    print(f"[!] Order #{oid}: Manual Stop triggered, leaving calls...")
-                    for client, call_py in workers:
-                        try:
-                            chat_id = await join_target(client, link)
-                            peer_id = int(f"-100{chat_id}") if chat_id > 0 else chat_id
-                            await call_py.leave_call(peer_id)
-                        except Exception:
-                            pass
-                    break
+            await asyncio.sleep(0.4)
         except Exception:
             pass
 
+        peer_id = await resolve_peer(client, link)
+
+        # Leave if already in call to refresh entry
+        try:
+            await call_py.leave_call(peer_id)
+            await asyncio.sleep(0.4)
+        except Exception:
+            pass
+
+        # Join Livestream / Voice Chat
+        await call_py.play(
+            peer_id,
+            MediaStream(
+                SILENCE_FILE,
+                video_flags=MediaStream.Flags.IGNORE
+            )
+        )
+        last_status = f"Order #{oid}: Joined {peer_id} as {fn} {ln}"
+        print(f"[+] {last_status}")
+        return True
+    except Exception as e:
+        last_status = f"Order #{oid} Join Error: {type(e).__name__} -> {e}"
+        print(f"[!] {last_status}")
+        return False
+
 async def execute_order(session, order):
+    global last_status
     oid = order["id"]
     link = order["meeting_link"]
     qty = int(order["quantity"])
-
-    print(f"[*] Executing Order #{oid} -> {link} | {qty} views")
 
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
@@ -172,42 +153,43 @@ async def execute_order(session, order):
 
     batch_size = max(1, len(workers))
     remaining = qty
+    success_count = 0
 
     while remaining > 0:
         current_wave = min(remaining, batch_size)
         selected = get_cyclic_workers(current_wave)
         for client, call_py in selected:
-            await single_bot_join_stay(oid, client, call_py, link)
+            ok = await single_bot_join_stay(oid, client, call_py, link)
+            if ok:
+                success_count += 1
             await asyncio.sleep(1.2)
         remaining -= current_wave
         if remaining > 0:
             await asyncio.sleep(2.5)
 
+    final_st = "Completed" if success_count > 0 else "Canceled"
     await session.post(CPANEL_API, data={
-        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Completed"
+        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st
     }, ssl=False)
-    print(f"[+] Order #{oid} Completed — Bots active in meeting!")
-
-    asyncio.create_task(monitor_manual_stop(session, oid, link))
 
 async def poll_cpanel():
+    global last_status
     await load_workers()
-    print(f"[*] Engine Running | Total Bots Ready: {len(workers)}")
-
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
         while True:
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
                     data = await r.json(content_type=None)
-                    for order in data.get("orders", []):
+                    orders = data.get("orders", [])
+                    for order in orders:
                         asyncio.create_task(execute_order(session, order))
             except Exception as e:
-                print(f"[!] Poll Error: {e}")
+                last_status = f"Poll Error: {e}"
             await asyncio.sleep(5)
 
 async def health_check(request):
-    return web.Response(text=f"LaviLive Engine Active | Bots: {len(workers)}")
+    return web.Response(text=f"LaviLive Engine | Bots: {len(workers)} | Status: {last_status}")
 
 async def main():
     app = web.Application()
