@@ -12,11 +12,13 @@ from telethon.tl.functions.messages import ImportChatInviteRequest
 from pytgcalls import PyTgCalls
 from pytgcalls.types import MediaStream
 
+# ================= CONFIG =================
 API_ID        = 33158351
 API_HASH      = "806b779947fe00bbfbd74ce26d7a7d03"
 CPANEL_API    = "https://telegrambot.us.cc/api.php"
 WORKER_SECRET = "WORKER_SECRET_999"
 SILENCE_FILE  = "/app/silence.mp3"
+# ==========================================
 
 FIRST_NAMES = [
     "Aarav", "Rohan", "Vikram", "Kabir", "Aditya", "Siddharth", "Karan", "Arjun",
@@ -123,7 +125,9 @@ async def execute_order(session, order):
     link = order["meeting_link"]
     qty  = int(order["quantity"])
 
-    await session.post(CPANEL_API, data={"key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"}, ssl=False)
+    await session.post(CPANEL_API, data={
+        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
+    }, ssl=False)
 
     remaining = qty
     ok_count  = 0
@@ -140,7 +144,9 @@ async def execute_order(session, order):
             await asyncio.sleep(2.5)
 
     final_st = "Completed" if ok_count > 0 else "Canceled"
-    await session.post(CPANEL_API, data={"key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st}, ssl=False)
+    await session.post(CPANEL_API, data={
+        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st
+    }, ssl=False)
 
 async def poll_cpanel():
     global last_status
@@ -149,9 +155,17 @@ async def poll_cpanel():
         while True:
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
-                    data = await r.json(content_type=None)
-                    for order in data.get("orders", []):
-                        asyncio.create_task(execute_order(session, order))
+                    raw = await r.text()
+                    try:
+                        data = await r.json(content_type=None)
+                    except Exception:
+                        data = None
+                    if isinstance(data, dict):
+                        orders = data.get("orders", [])
+                        for order in orders:
+                            asyncio.create_task(execute_order(session, order))
+                    else:
+                        last_status = f"API Returned Non-JSON: {raw[:80]}"
             except Exception as e:
                 last_status = f"Poll Error: {e}"
             await asyncio.sleep(5)
