@@ -80,7 +80,7 @@ def get_cyclic_workers(qty):
     return selected
 
 async def resolve_peer(client, link):
-    clean = link.split("?")[0].rstrip("/")
+    clean = link.strip().split("?")[0].rstrip("/")
     if "/+" in clean or "/joinchat/" in clean:
         invite_hash = clean.split("/")[-1].replace("+", "")
         try:
@@ -89,7 +89,8 @@ async def resolve_peer(client, link):
         except Exception:
             entity = await client.get_entity(clean)
     else:
-        entity = await client.get_entity(clean.split("/")[-1])
+        username = clean.split("/")[-1].lstrip("@")
+        entity = await client.get_entity(username)
         try:
             await client(JoinChannelRequest(entity))
         except Exception:
@@ -107,20 +108,27 @@ async def single_bot_join_stay(oid, client, call_py, link):
             pass
 
         peer_id = await resolve_peer(client, link)
+
         try:
             await call_py.leave_call(peer_id)
             await asyncio.sleep(0.4)
         except Exception:
             pass
 
-        await call_py.play(peer_id, MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE))
+        await call_py.play(
+            peer_id,
+            MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
+        )
         last_status = f"Order #{oid}: Joined {peer_id} as {fn} {ln}"
+        print(f"[+] {last_status}")
         return True
     except Exception as e:
         last_status = f"Order #{oid} Join Error: {type(e).__name__} -> {e}"
+        print(f"[!] {last_status}")
         return False
 
 async def execute_order(session, order):
+    global last_status
     oid  = order["id"]
     link = order["meeting_link"]
     qty  = int(order["quantity"])
@@ -147,6 +155,8 @@ async def execute_order(session, order):
     await session.post(CPANEL_API, data={
         "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st
     }, ssl=False)
+    if ok_count > 0:
+        last_status = f"Order #{oid} Completed ({ok_count}/{qty} joined)"
 
 async def poll_cpanel():
     global last_status
@@ -161,8 +171,7 @@ async def poll_cpanel():
                     except Exception:
                         data = None
                     if isinstance(data, dict):
-                        orders = data.get("orders", [])
-                        for order in orders:
+                        for order in data.get("orders", []):
                             asyncio.create_task(execute_order(session, order))
                     else:
                         last_status = f"API Returned Non-JSON: {raw[:80]}"
