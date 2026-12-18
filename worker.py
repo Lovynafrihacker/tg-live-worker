@@ -35,21 +35,8 @@ LAST_NAMES = [
 
 workers         = []
 loaded_sessions = set()
-rr_index        = 0
-used_names      = set()
+active_orders   = set()
 last_status     = "Initializing..."
-
-def get_unique_indian_name():
-    global used_names
-    if len(used_names) > 400:
-        used_names.clear()
-    for _ in range(40):
-        fn, ln = random.choice(FIRST_NAMES), random.choice(LAST_NAMES)
-        full = f"{fn} {ln}"
-        if full not in used_names:
-            used_names.add(full)
-            return fn, ln
-    return random.choice(FIRST_NAMES), random.choice(LAST_NAMES)
 
 def ensure_silence_file():
     if not os.path.exists(SILENCE_FILE):
@@ -67,9 +54,17 @@ async def load_single_session(path):
         await client.connect()
         if not await client.is_user_authorized():
             return
+        # Ek baar startup par Indian naam set kar do (order ke waqt delay nahi hoga)
+        try:
+            await client(UpdateProfileRequest(
+                first_name=random.choice(FIRST_NAMES),
+                last_name=random.choice(LAST_NAMES)
+            ))
+        except Exception:
+            pass
         call_py = PyTgCalls(client)
         await call_py.start()
-        workers.append((client, call_py))
+        workers.append((client, call_py, os.path.basename(path)))
         loaded_sessions.add(path)
         last_status = f"Ready | Active Bots: {len(workers)}"
     except Exception as e:
@@ -77,12 +72,12 @@ async def load_single_session(path):
 
 async def load_local_sessions():
     ensure_silence_file()
-    for path in sorted(glob.glob(f"{SESSIONS_DIR}/*.session")):
-        await load_single_session(path)
+    tasks = [load_single_session(p) for p in sorted(glob.glob(f"{SESSIONS_DIR}/*.session"))]
+    if tasks:
+        await asyncio.gather(*tasks)
     last_status = f"Ready | Active Bots: {len(workers)}"
 
 async def sync_sessions_from_cpanel(session):
-    """Download newly uploaded .session files from frontend cPanel and hot-load them."""
     try:
         async with session.get(f"{CPANEL_API}?action=worker_list_sessions&key={WORKER_SECRET}") as r:
             data = await r.json(content_type=None)
@@ -100,14 +95,6 @@ async def sync_sessions_from_cpanel(session):
                             await load_single_session(local_path)
     except Exception:
         pass
-
-def get_cyclic_workers(qty):
-    global rr_index
-    if not workers:
-        return []
-    selected = [workers[(rr_index + i) % len(workers)] for i in range(qty)]
-    rr_index += qty
-    return selected
 
 async def resolve_peer(client, link):
     clean = link.strip().split("?")[0].rstrip("/")
@@ -127,63 +114,58 @@ async def resolve_peer(client, link):
             pass
     return await client.get_peer_id(entity)
 
-async def single_bot_join_stay(oid, client, call_py, link):
-    global last_status
+async def fast_join(client, call_py, sname, link):
     try:
-        fn, ln = get_unique_indian_name()
-        try:
-            await client(UpdateProfileRequest(first_name=fn, last_name=ln))
-            await asyncio.sleep(0.4)
-        except Exception:
-            pass
-
         peer_id = await resolve_peer(client, link)
-        try:
-            await call_py.leave_call(peer_id)
-            await asyncio.sleep(0.4)
-        except Exception:
-            pass
-
         await call_py.play(
             peer_id,
             MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
         )
-        last_status = f"Order #{oid}: Joined {peer_id} as {fn} {ln}"
-        return True
+        return True, None
     except Exception as e:
-        last_status = f"Order #{oid} Join Error: {type(e).__name__} -> {e}"
-        return False
+        return False, f"{sname}: {type(e).__name__} -> {e}"
 
 async def execute_order(session, order):
     global last_status
     oid  = order["id"]
+    if oid in active_orders:
+        return
+    active_orders.add(oid)
+
     link = order["meeting_link"]
     qty  = int(order["quantity"])
 
-    await session.post(CPANEL_API, data={
-        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
-    }, ssl=False)
+    try:
+        await session.post(CPANEL_API, data={
+            "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "In progress"
+        }, ssl=False)
 
-    remaining = qty
-    ok_count  = 0
-    batch     = max(1, len(workers))
+        # Sirf unique active bots hi join honge (ek account = 1 real view)
+        selected = workers[:min(qty, len(workers))]
+        if not selected:
+            last_status = f"Order #{oid}: No active sessions loaded!"
+            await session.post(CPANEL_API, data={
+                "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": "Canceled"
+            }, ssl=False)
+            return
 
-    while remaining > 0:
-        wave = min(remaining, batch)
-        for client, call_py in get_cyclic_workers(wave):
-            if await single_bot_join_stay(oid, client, call_py, link):
-                ok_count += 1
-            await asyncio.sleep(1.2)
-        remaining -= wave
-        if remaining > 0:
-            await asyncio.sleep(2.5)
+        # Sabhi bots ko ek saath PARALLEL fire karo
+        results = await asyncio.gather(*[fast_join(c, p, s, link) for c, p, s in selected])
+        ok_count = sum(1 for ok, _ in results if ok)
+        errors   = [err for ok, err in results if not ok and err]
 
-    final_st = "Completed" if ok_count > 0 else "Canceled"
-    await session.post(CPANEL_API, data={
-        "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st
-    }, ssl=False)
-    if ok_count > 0:
-        last_status = f"Order #{oid} Completed ({ok_count}/{qty} joined)"
+        if ok_count > 0:
+            final_st = "Completed"
+            last_status = f"Order #{oid}: Joined {ok_count}/{len(selected)} (Req: {qty}, Available: {len(workers)})"
+        else:
+            final_st = "Canceled"
+            last_status = f"Order #{oid} Failed: {errors[0] if errors else 'Unknown error'}"
+
+        await session.post(CPANEL_API, data={
+            "key": WORKER_SECRET, "action": "worker_update", "order_id": oid, "status": final_st
+        }, ssl=False)
+    finally:
+        active_orders.discard(oid)
 
 async def poll_cpanel():
     global last_status
@@ -191,29 +173,22 @@ async def poll_cpanel():
     tick = 0
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
         while True:
-            # Every 30 seconds (6 ticks * 5s), sync newly uploaded .session files from frontend
-            if tick % 6 == 0:
+            if tick % 15 == 0:  # Har 30 second mein nayi .session files sync
                 await sync_sessions_from_cpanel(session)
             tick += 1
 
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
-                    raw = await r.text()
-                    try:
-                        data = await r.json(content_type=None)
-                    except Exception:
-                        data = None
+                    data = await r.json(content_type=None)
                     if isinstance(data, dict):
                         for order in data.get("orders", []):
                             asyncio.create_task(execute_order(session, order))
-                    else:
-                        last_status = f"API Returned Non-JSON: {raw[:80]}"
             except Exception as e:
                 last_status = f"Poll Error: {e}"
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)  # Fast 2-second polling
 
 async def health_check(request):
-    return web.Response(text=f"LaviLive Engine | Bots: {len(workers)} | Status: {last_status}")
+    return web.Response(text=f"LaviLive Turbo | Bots: {len(workers)} | Status: {last_status}")
 
 async def main():
     app = web.Application()
