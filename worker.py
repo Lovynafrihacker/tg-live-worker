@@ -18,7 +18,10 @@ API_HASH      = "806b779947fe00bbfbd74ce26d7a7d03"
 CPANEL_API    = "https://telegrambot.us.cc/api.php"
 WORKER_SECRET = "WORKER_SECRET_999"
 SILENCE_FILE  = "/app/silence.mp3"
+SESSIONS_DIR  = "sessions"
 # ==========================================
+
+os.makedirs(SESSIONS_DIR, exist_ok=True)
 
 FIRST_NAMES = [
     "Aarav", "Rohan", "Vikram", "Kabir", "Aditya", "Siddharth", "Karan", "Arjun",
@@ -30,10 +33,11 @@ LAST_NAMES = [
     "Yadav", "Chauhan", "Joshi", "Mehta", "Malhotra", "Kapoor", "Bansal", "Chopra"
 ]
 
-workers     = []
-rr_index    = 0
-used_names  = set()
-last_status = "Initializing..."
+workers         = []
+loaded_sessions = set()
+rr_index        = 0
+used_names      = set()
+last_status     = "Initializing..."
 
 def get_unique_indian_name():
     global used_names
@@ -54,22 +58,48 @@ def ensure_silence_file():
             "-t", "10", "-q:a", "9", "-acodec", "libmp3lame", SILENCE_FILE
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-async def load_workers():
+async def load_single_session(path):
     global last_status
+    if path in loaded_sessions:
+        return
+    try:
+        client = TelegramClient(path.replace(".session", ""), API_ID, API_HASH)
+        await client.connect()
+        if not await client.is_user_authorized():
+            return
+        call_py = PyTgCalls(client)
+        await call_py.start()
+        workers.append((client, call_py))
+        loaded_sessions.add(path)
+        last_status = f"Ready | Active Bots: {len(workers)}"
+    except Exception as e:
+        last_status = f"Load Error ({os.path.basename(path)}): {e}"
+
+async def load_local_sessions():
     ensure_silence_file()
-    session_files = sorted(glob.glob("sessions/*.session"))
-    for path in session_files:
-        try:
-            client = TelegramClient(path.replace(".session", ""), API_ID, API_HASH)
-            await client.connect()
-            if not await client.is_user_authorized():
-                continue
-            call_py = PyTgCalls(client)
-            await call_py.start()
-            workers.append((client, call_py))
-        except Exception as e:
-            last_status = f"Load Error: {e}"
+    for path in sorted(glob.glob(f"{SESSIONS_DIR}/*.session")):
+        await load_single_session(path)
     last_status = f"Ready | Active Bots: {len(workers)}"
+
+async def sync_sessions_from_cpanel(session):
+    """Download newly uploaded .session files from frontend cPanel and hot-load them."""
+    try:
+        async with session.get(f"{CPANEL_API}?action=worker_list_sessions&key={WORKER_SECRET}") as r:
+            data = await r.json(content_type=None)
+            if not isinstance(data, dict):
+                return
+            for fname in data.get("sessions", []):
+                local_path = os.path.join(SESSIONS_DIR, fname)
+                if not os.path.exists(local_path):
+                    url = f"{CPANEL_API}?action=worker_download_session&key={WORKER_SECRET}&file={fname}"
+                    async with session.get(url) as dr:
+                        if dr.status == 200:
+                            content = await dr.read()
+                            with open(local_path, "wb") as f:
+                                f.write(content)
+                            await load_single_session(local_path)
+    except Exception:
+        pass
 
 def get_cyclic_workers(qty):
     global rr_index
@@ -108,7 +138,6 @@ async def single_bot_join_stay(oid, client, call_py, link):
             pass
 
         peer_id = await resolve_peer(client, link)
-
         try:
             await call_py.leave_call(peer_id)
             await asyncio.sleep(0.4)
@@ -120,11 +149,9 @@ async def single_bot_join_stay(oid, client, call_py, link):
             MediaStream(SILENCE_FILE, video_flags=MediaStream.Flags.IGNORE)
         )
         last_status = f"Order #{oid}: Joined {peer_id} as {fn} {ln}"
-        print(f"[+] {last_status}")
         return True
     except Exception as e:
         last_status = f"Order #{oid} Join Error: {type(e).__name__} -> {e}"
-        print(f"[!] {last_status}")
         return False
 
 async def execute_order(session, order):
@@ -160,9 +187,15 @@ async def execute_order(session, order):
 
 async def poll_cpanel():
     global last_status
-    await load_workers()
+    await load_local_sessions()
+    tick = 0
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
         while True:
+            # Every 30 seconds (6 ticks * 5s), sync newly uploaded .session files from frontend
+            if tick % 6 == 0:
+                await sync_sessions_from_cpanel(session)
+            tick += 1
+
             try:
                 async with session.get(f"{CPANEL_API}?action=worker_fetch&key={WORKER_SECRET}") as r:
                     raw = await r.text()
